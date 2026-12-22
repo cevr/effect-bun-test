@@ -40,7 +40,7 @@
  *
  * @module
  */
-import type { Scope } from "effect";
+import type { Context, Scope } from "effect";
 import { Effect, Fiber, Layer } from "effect";
 import type { TestClock } from "effect/testing";
 import { TestClock as TestClockImpl } from "effect/testing";
@@ -50,7 +50,11 @@ import {
   onTestFinished,
   setDefaultTimeout as bunSetDefaultTimeout,
   test as bunTest,
+  type TestOptions,
 } from "bun:test";
+import { type Arbitraries, type ArbitraryValues, check, type PropertyOptions } from "./property.js";
+
+export type { Arbitraries, PropertyOptions } from "./property.js";
 
 type TestEnv = TestClock.TestClock;
 
@@ -161,22 +165,91 @@ const run = <E>(
  */
 const register =
   (test: typeof bunTest) =>
-  <E>(name: string, effect: () => Effect.Effect<void, E>, timeout: number | undefined): void => {
-    const deadline = timeout ?? defaultTimeout;
-    test(name, () => run(effect, deadline), deadline);
+  <E>(
+    name: string,
+    effect: () => Effect.Effect<void, E>,
+    options: number | TestOptions | undefined,
+  ): void => {
+    const own = typeof options === "number" ? { timeout: options } : options;
+    const deadline = own?.timeout ?? defaultTimeout;
+    const body = () => run(effect, deadline);
+    if (own?.retry === undefined && own?.repeats === undefined) test(name, body, deadline);
+    else test(name, body, { ...own, timeout: deadline });
   };
 
 const asTest = register(bunTest);
 const asSerial = register(bunTest.serial);
 
+/** Give an effect what its runner provides. */
+type Prepare<R> = <A, E>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E>;
+
+/**
+ * Register an effectful property test: `self` runs once for each generated
+ * input, and again for each shrunk one. Returning `false`, a typed error or a
+ * defect (a failed `expect`) falsifies it.
+ */
+type PropertyTest<R> = <const Arbs extends Arbitraries, A, E>(
+  name: string,
+  arbitraries: Arbs,
+  self: (values: ArbitraryValues<Arbs>) => Effect.Effect<A, E, R>,
+  options?: PropertyOptions,
+) => void;
+
+/**
+ * A property test over `prepare`, which is made once for the test (a layer is
+ * built there) and then prepares every run.
+ */
+const property =
+  (as: typeof asTest) =>
+  <R, EL>(prepare: Effect.Effect<Prepare<R>, EL, Scope.Scope>): PropertyTest<R> =>
+  (name, arbitraries, self, options) =>
+    as(
+      name,
+      () =>
+        prepare.pipe(
+          Effect.flatMap((each) => check(arbitraries, (values) => each(self(values)), options)),
+          Effect.scoped,
+        ),
+      options,
+    );
+
 /** A runner, and its `.serial` form, over `prepare`. */
-const runner = <R>(prepare: <E>(effect: Effect.Effect<void, E, R>) => Effect.Effect<void, E>) => {
-  const on =
-    (as: typeof asTest) =>
-    <E>(name: string, fn: () => Effect.Effect<void, E, R>, timeout?: number) =>
-      as(name, () => prepare(fn()), timeout);
+const runner = <R>(prepare: Prepare<R>) => {
+  const on = (as: typeof asTest) =>
+    Object.assign(
+      <E>(name: string, fn: () => Effect.Effect<void, E, R>, timeout?: number) =>
+        as(name, () => prepare(fn()), timeout),
+      { prop: property(as)(Effect.succeed(prepare)) },
+    );
   return { test: on(asTest), serial: on(asSerial) };
 };
+
+const syncProperty =
+  (as: typeof asTest) =>
+  <const Arbs extends Arbitraries>(
+    name: string,
+    arbitraries: Arbs,
+    self: (values: ArbitraryValues<Arbs>) => boolean | void,
+    options?: PropertyOptions,
+  ): void =>
+    as(
+      name,
+      () =>
+        check(
+          arbitraries,
+          (values) => {
+            const result: unknown = self(values);
+            if (result !== undefined && typeof result !== "boolean") {
+              throw new TypeError(
+                "it.prop callbacks must return boolean or void. Use it.effect.prop for Effect callbacks.",
+              );
+            }
+            return Effect.succeed(result);
+          },
+          options,
+        ),
+      options,
+    );
 
 /**
  * Yield to allow forked fibers to process.
@@ -186,20 +259,28 @@ const runner = <R>(prepare: <E>(effect: Effect.Effect<void, E, R>) => Effect.Eff
 export const yieldFibers = Effect.yieldNow.pipe(Effect.repeat({ times: 9 }));
 
 /** Test function returned by `.layer()` */
-type LayeredTest<R> = <E>(
-  name: string,
-  fn: () => Effect.Effect<void, E, R>,
-  timeout?: number,
-) => void;
+interface LayeredTest<R> {
+  <E>(name: string, fn: () => Effect.Effect<void, E, R>, timeout?: number): void;
+  /** A property test whose runs share one build of the layer. */
+  readonly prop: PropertyTest<R>;
+}
 
-const effect = runner(<E>(self: Effect.Effect<void, E, TestEnv>) =>
+/** The runner `.layer(layer)` returns: `test`, and its `.prop` over one build of `layer`. */
+const layered = <R, ROut, EL>(
+  layer: Layer.Layer<ROut, EL>,
+  test: <E>(name: string, fn: () => Effect.Effect<void, E, R>, timeout?: number) => void,
+  prepare: (context: Context.Context<ROut>) => Prepare<R>,
+): LayeredTest<R> =>
+  Object.assign(test, { prop: property(asTest)(Effect.map(Layer.build(layer), prepare)) });
+
+const effect = runner(<A, E>(self: Effect.Effect<A, E, TestEnv>) =>
   self.pipe(Effect.scoped, Effect.provide(TestClockImpl.layer())),
 );
-const scoped = runner(<E>(self: Effect.Effect<void, E, TestEnv | Scope.Scope>) =>
+const scoped = runner(<A, E>(self: Effect.Effect<A, E, TestEnv | Scope.Scope>) =>
   self.pipe(Effect.scoped, Effect.provide(TestClockImpl.layer())),
 );
-const live = runner(<E>(self: Effect.Effect<void, E>) => self);
-const scopedLive = runner(<E>(self: Effect.Effect<void, E, Scope.Scope>) =>
+const live = runner(<A, E>(self: Effect.Effect<A, E>) => self);
+const scopedLive = runner(<A, E>(self: Effect.Effect<A, E, Scope.Scope>) =>
   self.pipe(Effect.scoped),
 );
 
@@ -208,7 +289,9 @@ const scopedLive = runner(<E>(self: Effect.Effect<void, E, Scope.Scope>) =>
  *
  * Each variant has a `.layer(layer)` method that returns a test function
  * with the layer pre-provided — eliminating per-test `.pipe(Effect.provide(layer))`,
- * and a `.serial` form that runs the test alone, as `test.serial` does.
+ * a `.serial` form that runs the test alone, as `test.serial` does, and a
+ * `.prop` form that checks a property over generated inputs, as do its
+ * `.layer(layer)` and `.serial` forms.
  *
  * - `it.effect` - Run with TestClock
  * - `it.scoped` - Run scoped effect with TestClock
@@ -217,19 +300,31 @@ const scopedLive = runner(<E>(self: Effect.Effect<void, E, Scope.Scope>) =>
  */
 export const it = {
   /**
+   * Check a synchronous property over generated inputs, given as a tuple or a
+   * record of Schemas and Arbitraries. Returning `false` or throwing falsifies
+   * it; the failure prints the shrunk input and a `Replay` token.
+   */
+  prop: Object.assign(syncProperty(asTest), { serial: syncProperty(asSerial) }),
+
+  /**
    * Run effect with TestClock.
    * Use for tests that need time control.
    */
   effect: Object.assign(effect.test, {
     serial: effect.serial,
-    layer:
-      <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | TestEnv> =>
-      (name, fn, timeout) =>
-        asTest(
-          name,
-          () => fn().pipe(Effect.scoped, Effect.provide(Layer.merge(TestClockImpl.layer(), layer))),
-          timeout,
-        ),
+    layer: <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | TestEnv> =>
+      layered(
+        layer,
+        (name, fn, timeout) =>
+          asTest(
+            name,
+            () =>
+              fn().pipe(Effect.scoped, Effect.provide(Layer.merge(TestClockImpl.layer(), layer))),
+            timeout,
+          ),
+        (context) => (self) =>
+          self.pipe(Effect.provide(context), Effect.scoped, Effect.provide(TestClockImpl.layer())),
+      ),
   }),
 
   /**
@@ -238,14 +333,19 @@ export const it = {
    */
   scoped: Object.assign(scoped.test, {
     serial: scoped.serial,
-    layer:
-      <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | TestEnv | Scope.Scope> =>
-      (name, fn, timeout) =>
-        asTest(
-          name,
-          () => fn().pipe(Effect.scoped, Effect.provide(Layer.merge(TestClockImpl.layer(), layer))),
-          timeout,
-        ),
+    layer: <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | TestEnv | Scope.Scope> =>
+      layered(
+        layer,
+        (name, fn, timeout) =>
+          asTest(
+            name,
+            () =>
+              fn().pipe(Effect.scoped, Effect.provide(Layer.merge(TestClockImpl.layer(), layer))),
+            timeout,
+          ),
+        (context) => (self) =>
+          self.pipe(Effect.provide(context), Effect.scoped, Effect.provide(TestClockImpl.layer())),
+      ),
   }),
 
   /**
@@ -254,10 +354,12 @@ export const it = {
    */
   live: Object.assign(live.test, {
     serial: live.serial,
-    layer:
-      <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut> =>
-      (name, fn, timeout) =>
-        asTest(name, () => fn().pipe(Effect.provide(layer)), timeout),
+    layer: <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut> =>
+      layered(
+        layer,
+        (name, fn, timeout) => asTest(name, () => fn().pipe(Effect.provide(layer)), timeout),
+        (context) => (self) => self.pipe(Effect.provide(context)),
+      ),
   }),
 
   /**
@@ -266,10 +368,13 @@ export const it = {
    */
   scopedLive: Object.assign(scopedLive.test, {
     serial: scopedLive.serial,
-    layer:
-      <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | Scope.Scope> =>
-      (name, fn, timeout) =>
-        asTest(name, () => fn().pipe(Effect.scoped, Effect.provide(layer)), timeout),
+    layer: <ROut, EL>(layer: Layer.Layer<ROut, EL>): LayeredTest<ROut | Scope.Scope> =>
+      layered(
+        layer,
+        (name, fn, timeout) =>
+          asTest(name, () => fn().pipe(Effect.scoped, Effect.provide(layer)), timeout),
+        (context) => (self) => self.pipe(Effect.provide(context), Effect.scoped),
+      ),
   }),
 };
 
