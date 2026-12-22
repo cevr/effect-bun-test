@@ -72,6 +72,64 @@ Each runner takes an optional `timeout` (milliseconds) after the test, has a
 `.serial` form (`it.live.serial(...)`) that registers the test with
 `test.serial`, so it runs alone even in a concurrent file.
 
+### Property tests
+
+`it.prop` checks a synchronous property over generated inputs, and
+`it.effect.prop` an effectful one, with the signatures of `@effect/vitest`.
+The inputs are a tuple or a record of Schemas and `effect/Arbitrary` values:
+
+```ts
+import { Arbitrary, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { expect, it } from "effect-bun-test";
+
+it.prop("reversing twice is the identity", [Schema.Array(Schema.Int)], ([values]) => {
+  expect(values.toReversed().toReversed()).toEqual(values);
+});
+
+const even = Arbitrary.map(Arbitrary.schema(Schema.Int), (n) => n * 2);
+
+it.effect.prop(
+  "sleeps on the TestClock",
+  { n: even, name: Schema.String },
+  ({ n }) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("1 hour");
+      return n % 2 === 0;
+    }),
+  { timeout: 10_000, arbitrary: { runs: 500 } },
+);
+```
+
+Returning `false`, throwing (a failed `expect`), a typed error and a defect all
+falsify the property. The failure prints the smallest input found, what
+failed, and a token that reruns that case:
+
+```
+error: Property falsified after 33 run(s) and 2 shrink(s)
+Shrunk input: {"n":6}
+Failure: returned false
+Replay: [0,"1",32,3,[2,0],"ReturnedFalse"]
+```
+
+To rerun it, pass the token as it is printed, in a string:
+`{ arbitrary: { replay: '[0,"1",32,3,[2,0],"ReturnedFalse"]' } }`. A token holds
+for the same property and the same `effect` version. A property that interrupts
+itself fails the test with the input at hand, not shrunk and with no token.
+
+- The last argument is a timeout in milliseconds, or bun's test options
+  (`timeout`, `retry`, `repeats`) with Effect's `CheckOptions` under
+  `arbitrary`: `runs`, `seed`, `size`, `maxShrinks`, `concurrency`, `replay`.
+  The timeout covers the whole test: every run, and the shrinking.
+- Every runner has `.prop`, and so do its `.serial` and `.layer(layer)` forms;
+  `it.prop.serial` is the serial form of `it.prop`.
+- Each run has a `TestClock` (and a scope) of its own, starting at zero. As in
+  any `it.effect` test, a sleep ends when the test adjusts the clock.
+- `it.effect.layer(layer).prop` builds `layer` once for the test, and all its
+  runs share it: state a run leaves in a service is there for the next one.
+- Property tests need Effect 4; `effect-bun-test/v3` has none.
+  `effect/Arbitrary` is marked unstable, so a minor release of Effect can change it.
+
 ### Timeouts
 
 Every runner runs the test's effect on a fiber of its own and interrupts it
