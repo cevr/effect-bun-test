@@ -1,6 +1,6 @@
 {
   "name": "effect-bun-test",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Effect testing utilities for Bun",
   "repository": {
     "type": "git",
